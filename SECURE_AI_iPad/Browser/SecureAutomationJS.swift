@@ -8,7 +8,7 @@ import Foundation
 enum SecureAutomationJS {
     static let engineScript: String = #"""
     (function() {
-      if (window.__SECURE_AI_IPAD_V27__) return;
+      if (window.__SECURE_AI_IPAD_V28__) return;
 
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1573,10 +1573,46 @@ enum SecureAutomationJS {
         return await confirmSwalDelete();
       }
 
-      async function deleteItemInHeading(headingIndex, code) {
+      async function deleteHeading(headingIndex, headingText) {
+        await dismissSwalIfAny();
+        const row = findHeadingRowByTextOrIndex(headingText || '', headingIndex);
+        if (!row) {
+          return { ok: false, message: `Heading "${headingText || '#' + (headingIndex + 1)}" not found for deletion.` };
+        }
+        try { row.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+        await sleep(160);
+
+        let delBtn = row.querySelector('.fa-trash, .fa-trash-alt, .bi-trash, [title*="Delete" i], [aria-label*="Delete" i]');
+        if (!delBtn) {
+          const rr = row.getBoundingClientRect();
+          const icons = Array.from(row.querySelectorAll('button, a, svg, i, img, mat-icon, fa-icon, span'))
+            .filter((el) => {
+              if (!isVisible(el)) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 10 || r.width > 44 || r.height < 10 || r.height > 44) return false;
+              if (r.left < rr.left + rr.width * 0.58 || r.right > rr.right - 16) return false;
+              const cls = typeof el.className === 'string' ? el.className : (el.className?.baseVal || '');
+              const meta = `${cls} ${el.getAttribute('title') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+              if (meta.includes('chevron') || meta.includes('angle') || meta.includes('caret') || meta.includes('down') || meta.includes('up') || meta.includes('plus') || meta.includes('edit') || meta.includes('pencil')) {
+                return false;
+              }
+              return true;
+            })
+            .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+          delBtn = icons[0] || null;
+        }
+        if (!delBtn) {
+          return { ok: false, message: `Delete trash icon not found on heading "${headingText}".` };
+        }
+        const smallBtn = delBtn.closest?.('button, a');
+        await clickEl((smallBtn && smallBtn.getBoundingClientRect().width <= 56) ? smallBtn : delBtn);
+        return await confirmSwalDelete();
+      }
+
+      async function deleteItemInHeading(headingIndex, code, headingText = '') {
         await dismissSwalIfAny();
         const vw = window.innerWidth || 1024;
-        const row = findHeadingRowByTextOrIndex('', headingIndex);
+        const row = findHeadingRowByTextOrIndex(headingText || '', headingIndex);
         if (!row) return { ok: false, message: `Heading #${headingIndex + 1} not found for deletion.` };
         try { row.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
         const getContainer = () => row.closest('mat-expansion-panel, .card, .accordion-item, li') || row.parentElement || row;
@@ -1640,6 +1676,7 @@ enum SecureAutomationJS {
         fillMeasurements,
         addLumpSum,
         scrapeCurrentEstimate,
+        deleteHeading,
         deleteItemInHeading,
         deleteLumpSum,
         confirmSwalDelete,
@@ -1647,7 +1684,7 @@ enum SecureAutomationJS {
         hideCursor,
         isPortalLoading
       };
-      window.__SECURE_AI_IPAD_V27__ = true;
+      window.__SECURE_AI_IPAD_V28__ = true;
     })();
     """#
 }

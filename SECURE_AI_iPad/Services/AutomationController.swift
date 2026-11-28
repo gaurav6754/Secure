@@ -208,8 +208,101 @@ final class AutomationController: ObservableObject {
             }
 
             var found: [VerifyMismatch] = []
+
+            // Smart Heading Matching (by Title similarity + SOR code overlap) so deleting a middle heading NEVER shifts and corrupts all headings below it!
+            func normalizeHeadingKey(_ s: String) -> String {
+                s.uppercased()
+                    .replacingOccurrences(of: #"[^A-Z0-9 ]+"#, with: " ", options: .regularExpression)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            func headingMatchScore(pdf: EstimateHeading, portal: PortalScrapedHeading) -> Int {
+                let pNorm = normalizeHeadingKey(pdf.text)
+                let qNorm = normalizeHeadingKey(portal.text)
+                var score = 0
+                if !pNorm.isEmpty && !qNorm.isEmpty {
+                    if pNorm == qNorm {
+                        score += 100
+                    } else if pNorm.hasPrefix(qNorm) || qNorm.hasPrefix(pNorm) {
+                        score += 85
+                    } else if pNorm.count >= 8 && qNorm.count >= 8 && (pNorm.contains(String(qNorm.prefix(10))) || qNorm.contains(String(pNorm.prefix(10)))) {
+                        score += 70
+                    } else {
+                        let pWords = Set(pNorm.split(separator: " ").filter { $0.count >= 3 })
+                        let qWords = Set(qNorm.split(separator: " ").filter { $0.count >= 3 })
+                        let overlap = pWords.intersection(qWords).count
+                        if overlap >= 2 {
+                            score += 40 + overlap * 10
+                        }
+                    }
+                }
+                let pdfCodes = Set(pdf.items.map { $0.code.uppercased() })
+                let portalCodes = Set(portal.items.map { $0.code.uppercased() })
+                let codeOverlap = pdfCodes.intersection(portalCodes).count
+                if codeOverlap > 0 {
+                    score += 35 + codeOverlap * 15
+                }
+                return score
+            }
+
+            var usedPortalIndices = Set<Int>()
+            var matchedPortalForPDF: [Int: PortalScrapedHeading] = [:]
+
             for (hi, heading) in target.headings.enumerated() {
-                if hi >= scraped.headings.count {
+                var bestScore = 0
+                var bestIdx: Int? = nil
+                for (pi, pHead) in scraped.headings.enumerated() where !usedPortalIndices.contains(pi) {
+                    let sc = headingMatchScore(pdf: heading, portal: pHead)
+                    if sc > bestScore {
+                        bestScore = sc
+                        bestIdx = pi
+                    }
+                }
+                if let pi = bestIdx, bestScore >= 40 {
+                    usedPortalIndices.insert(pi)
+                    matchedPortalForPDF[hi] = scraped.headings[pi]
+                }
+            }
+
+            // 1. Delete any EXTRA headings on portal first (including any items inside them), from bottom to top so indices stay clean
+            for (pi, pHead) in scraped.headings.enumerated().reversed() where !usedPortalIndices.contains(pi) {
+                var repair: [AutomationUnit] = []
+                for pItem in pHead.items {
+                    let delItem = EstimateItem(code: pItem.code, description: pItem.description)
+                    repair.append(AutomationUnit(
+                        id: "FIX_DEL_EXH_ITEM_\(pi)_\(pItem.code)",
+                        kind: .deleteItem,
+                        label: "Delete Item \(pItem.code) in Extra Heading",
+                        headingIndex: pHead.index,
+                        itemIndex: nil,
+                        headingText: pHead.text,
+                        item: delItem,
+                        lumpSum: nil
+                    ))
+                }
+                repair.append(AutomationUnit(
+                    id: "FIX_DEL_EXH_\(pi)",
+                    kind: .deleteHeading,
+                    label: "Delete Extra Heading: \(pHead.text)",
+                    headingIndex: pHead.index,
+                    itemIndex: nil,
+                    headingText: pHead.text,
+                    item: nil,
+                    lumpSum: nil
+                ))
+                found.append(VerifyMismatch(
+                    category: "Extra Heading",
+                    summary: "Extra Heading '\(pHead.text)' on portal (will delete).",
+                    headingIndex: pHead.index,
+                    itemIndex: nil,
+                    repairUnits: repair
+                ))
+            }
+
+            // 2. Compare each PDF heading against its matched portal heading (or add if missing)
+            for (hi, heading) in target.headings.enumerated() {
+                guard let portalHeading = matchedPortalForPDF[hi] else {
                     var repair: [AutomationUnit] = [
                         AutomationUnit(id: "FIX_H\(hi)", kind: .addHeading, label: "Add Missing Heading: \(heading.text)", headingIndex: hi, itemIndex: nil, headingText: heading.text, item: nil, lumpSum: nil)
                     ]
@@ -229,7 +322,8 @@ final class AutomationController: ObservableObject {
                     continue
                 }
 
-                let portalHeading = scraped.headings[hi]
+                let pIdx = portalHeading.index
+                let pTitle = portalHeading.text.isEmpty ? heading.text : portalHeading.text
                 let portalByCode = Dictionary(portalHeading.items.map { ($0.code.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
                 let expectedCodes = Set(heading.items.map { $0.code.uppercased() })
 
@@ -237,15 +331,15 @@ final class AutomationController: ObservableObject {
                     let key = item.code.uppercased()
                     guard let pItem = portalByCode[key] else {
                         var repair: [AutomationUnit] = [
-                            AutomationUnit(id: "FIX_ADD_\(hi).\(ii)", kind: .addItem, label: "Add Missing Item \(item.code)", headingIndex: hi, itemIndex: ii, headingText: heading.text, item: item, lumpSum: nil)
+                            AutomationUnit(id: "FIX_ADD_\(hi).\(ii)", kind: .addItem, label: "Add Missing Item \(item.code)", headingIndex: pIdx, itemIndex: ii, headingText: pTitle, item: item, lumpSum: nil)
                         ]
                         if !item.measurements.isEmpty {
-                            repair.append(AutomationUnit(id: "FIX_MEAS_\(hi).\(ii)", kind: .fillMeasurements, label: "Fill Measurements \(item.code)", headingIndex: hi, itemIndex: ii, headingText: heading.text, item: item, lumpSum: nil))
+                            repair.append(AutomationUnit(id: "FIX_MEAS_\(hi).\(ii)", kind: .fillMeasurements, label: "Fill Measurements \(item.code)", headingIndex: pIdx, itemIndex: ii, headingText: pTitle, item: item, lumpSum: nil))
                         }
                         found.append(VerifyMismatch(
                             category: "Missing Item",
                             summary: "Heading \(hi + 1): Item \(item.code) missing on portal.",
-                            headingIndex: hi,
+                            headingIndex: pIdx,
                             itemIndex: ii,
                             repairUnits: repair
                         ))
@@ -258,16 +352,16 @@ final class AutomationController: ObservableObject {
                     let tol = max(0.05, expectedQty * 0.005)
                     if expectedQty > 0 && abs(portalQty - expectedQty) > tol {
                         var repair: [AutomationUnit] = [
-                            AutomationUnit(id: "FIX_DEL_QTY_\(hi).\(ii)", kind: .deleteItem, label: "Delete Wrong Qty \(item.code)", headingIndex: hi, itemIndex: ii, headingText: heading.text, item: item, lumpSum: nil),
-                            AutomationUnit(id: "FIX_READD_QTY_\(hi).\(ii)", kind: .addItem, label: "Re-Add \(item.code)", headingIndex: hi, itemIndex: ii, headingText: heading.text, item: item, lumpSum: nil)
+                            AutomationUnit(id: "FIX_DEL_QTY_\(hi).\(ii)", kind: .deleteItem, label: "Delete Wrong Qty \(item.code)", headingIndex: pIdx, itemIndex: ii, headingText: pTitle, item: item, lumpSum: nil),
+                            AutomationUnit(id: "FIX_READD_QTY_\(hi).\(ii)", kind: .addItem, label: "Re-Add \(item.code)", headingIndex: pIdx, itemIndex: ii, headingText: pTitle, item: item, lumpSum: nil)
                         ]
                         if !item.measurements.isEmpty {
-                            repair.append(AutomationUnit(id: "FIX_REMEAS_QTY_\(hi).\(ii)", kind: .fillMeasurements, label: "Re-Fill Measurements \(item.code)", headingIndex: hi, itemIndex: ii, headingText: heading.text, item: item, lumpSum: nil))
+                            repair.append(AutomationUnit(id: "FIX_REMEAS_QTY_\(hi).\(ii)", kind: .fillMeasurements, label: "Re-Fill Measurements \(item.code)", headingIndex: pIdx, itemIndex: ii, headingText: pTitle, item: item, lumpSum: nil))
                         }
                         found.append(VerifyMismatch(
                             category: "Qty Mismatch",
                             summary: String(format: "Heading %d: %@ qty is %.2f on portal (PDF expects %.2f) — will Delete & Re-Add.", hi + 1, item.code, portalQty, expectedQty),
-                            headingIndex: hi,
+                            headingIndex: pIdx,
                             itemIndex: ii,
                             repairUnits: repair
                         ))
@@ -279,10 +373,10 @@ final class AutomationController: ObservableObject {
                     found.append(VerifyMismatch(
                         category: "Extra Item",
                         summary: "Heading \(hi + 1): Extra item \(pItem.code) on portal (will delete).",
-                        headingIndex: hi,
+                        headingIndex: pIdx,
                         itemIndex: nil,
                         repairUnits: [
-                            AutomationUnit(id: "FIX_DEL_\(hi)_\(pItem.code)", kind: .deleteItem, label: "Delete Extra Item \(pItem.code)", headingIndex: hi, itemIndex: nil, headingText: heading.text, item: delItem, lumpSum: nil)
+                            AutomationUnit(id: "FIX_DEL_\(hi)_\(pItem.code)", kind: .deleteItem, label: "Delete Extra Item \(pItem.code)", headingIndex: pIdx, itemIndex: nil, headingText: pTitle, item: delItem, lumpSum: nil)
                         ]
                     ))
                 }
@@ -397,13 +491,17 @@ final class AutomationController: ObservableObject {
         case .deleteItem:
             guard let item = unit.item else { return (true, "Skipped delete") }
             let res = try await browser.callAutomationJS(
-                "return await window.__SECURE_AI_IPAD__.deleteItemInHeading(hi, code);",
-                arguments: ["hi": unit.headingIndex, "code": item.code]
+                "return await window.__SECURE_AI_IPAD__.deleteItemInHeading(hi, code, hText);",
+                arguments: ["hi": unit.headingIndex, "code": item.code, "hText": unit.headingText ?? ""]
             )
             return extractJSResult(res)
 
         case .deleteHeading:
-            return (true, "Delete heading handled")
+            let res = try await browser.callAutomationJS(
+                "return await window.__SECURE_AI_IPAD__.deleteHeading(hi, hText);",
+                arguments: ["hi": unit.headingIndex, "hText": unit.headingText ?? ""]
+            )
+            return extractJSResult(res)
 
         case .deleteLumpSum:
             guard let ls = unit.lumpSum else { return (true, "Skipped empty lump sum delete") }
