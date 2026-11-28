@@ -140,10 +140,10 @@ final class AutomationController: ObservableObject {
                         // If an item was already present on portal during Add Item, skip its immediately following Fill Measurements step to prevent duplicating rows
                         if unit.kind == .addItem && message.lowercased().contains("already present") {
                             let nextIdx = unitIdx + 1
-                            if nextIdx < queue.count,
-                               queue[nextIdx].kind == .fillMeasurements,
-                               queue[nextIdx].headingIndex == unit.headingIndex,
-                               queue[nextIdx].item?.code.uppercased() == unit.item?.code.uppercased() {
+                            if nextIdx < units.count,
+                               units[nextIdx].kind == .fillMeasurements,
+                               units[nextIdx].headingIndex == unit.headingIndex,
+                               units[nextIdx].item?.code.uppercased() == unit.item?.code.uppercased() {
                                 appendLog("⏭ Skipped duplicate measurement fill for already-present \(unit.item?.code ?? "")")
                                 completedSteps += 1
                                 unitIdx += 1
