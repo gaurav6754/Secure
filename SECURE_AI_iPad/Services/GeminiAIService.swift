@@ -144,8 +144,13 @@ final class GeminiAIService {
     }
 
     private func postAnthropic(apiKey: String, system: String, prompt: String, attachments: [AIAttachment]) async throws -> String {
-        guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
-            throw NSError(domain: "GeminiAIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Anthropic URL."])
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isFableAI = trimmedKey.lowercased().hasPrefix("sk-ant-fai-")
+        let endpointString = isFableAI
+            ? "https://api.fableaiapi.com/v1/messages"
+            : "https://api.anthropic.com/v1/messages"
+        guard let url = URL(string: endpointString) else {
+            throw NSError(domain: "GeminiAIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Claude endpoint URL."])
         }
         var contentBlocks: [[String: Any]] = []
         for att in attachments {
@@ -163,32 +168,55 @@ final class GeminiAIService {
         }
         contentBlocks.append(["type": "text", "text": "User Civil Engineering Request:\n\(prompt)\n\nReturn ONLY raw JSON strictly in English."])
 
-        let body: [String: Any] = [
-            "model": "claude-sonnet-4-5",
-            "max_tokens": 8192,
-            "system": system,
-            "messages": [["role": "user", "content": contentBlocks]]
+        let candidateModels = [
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-20250219"
         ]
+        var lastError = "Claude API request failed."
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 120
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        for model in candidateModels {
+            let body: [String: Any] = [
+                "model": model,
+                "max_tokens": 8192,
+                "system": system,
+                "messages": [["role": "user", "content": contentBlocks]]
+            ]
 
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 120
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
+            if isFableAI {
+                req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            }
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                lastError = "No HTTP response from Claude endpoint."
+                continue
+            }
+            if (200..<300).contains(http.statusCode) {
+                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let content = json["content"] as? [[String: Any]],
+                      let text = content.compactMap({ $0["text"] as? String }).joined().nilIfEmpty else {
+                    throw NSError(domain: "GeminiAIService", code: 502, userInfo: [NSLocalizedDescriptionKey: "Claude returned an empty response."])
+                }
+                return text
+            }
             let bodyText = String(data: data, encoding: .utf8) ?? "Anthropic error"
-            throw NSError(domain: "GeminiAIService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Claude API error: \(bodyText.prefix(240))"])
+            lastError = "Claude API error (\(http.statusCode)): \(bodyText.prefix(240))"
+            // Retry next model name only on model-not-found / 404 errors
+            if http.statusCode == 404 || bodyText.lowercased().contains("model") {
+                continue
+            }
+            break
         }
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let content = json["content"] as? [[String: Any]],
-              let text = content.compactMap({ $0["text"] as? String }).joined().nilIfEmpty else {
-            throw NSError(domain: "GeminiAIService", code: 502, userInfo: [NSLocalizedDescriptionKey: "Claude returned an empty response."])
-        }
-        return text
+        throw NSError(domain: "GeminiAIService", code: 500, userInfo: [NSLocalizedDescriptionKey: lastError])
     }
 
     private func decodeEstimateJSON(_ rawText: String, sourceName: String) throws -> EstimateDocument {
