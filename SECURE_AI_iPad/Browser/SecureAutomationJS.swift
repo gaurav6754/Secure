@@ -8,7 +8,7 @@ import Foundation
 enum SecureAutomationJS {
     static let engineScript: String = #"""
     (function() {
-      if (window.__SECURE_AI_IPAD_V28__) return;
+      if (window.__SECURE_AI_IPAD_V29__) return;
 
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -518,17 +518,18 @@ enum SecureAutomationJS {
 
       function findAddItemCandidatesInRow(row) {
         if (!row) return [];
+        const vw = window.innerWidth || 1024;
         const rowRect = row.getBoundingClientRect();
-        // The (i) info icon is on the left (~30-45% of row width).
-        // The action buttons [⊕ Add Item, ✎ Edit, 🗑 Delete] are ALWAYS on the RIGHT half (> 55% of row width).
-        // The collapse chevron (v) is at the far right edge (> rowRect.right - 26).
-        const minLeft = rowRect.left + rowRect.width * 0.55;
-        const maxRight = rowRect.right - 22;
+        // Use the full left-panel horizontal header band aligned vertically with this heading!
+        // Fixes short-titled expanded headings (e.g. "HALF BRICK MASONRY") where `row` only wraps the title column and ⊕ sits in a sibling column to its right!
+        const bandTop = rowRect.top - 10;
+        const bandBottom = rowRect.top + Math.min(rowRect.height, 84) + 10;
+        const bandMinLeft = Math.max(rowRect.left + Math.min(rowRect.width * 0.50, 120), vw * 0.16);
+        const bandMaxRight = Math.min(Math.max(rowRect.right, vw * 0.43), vw * 0.45);
 
         const out = [];
         const seen = new Set();
         const addCand = (el) => {
-          // NEVER walk up to a wide accordion header (<mat-expansion-panel-header role="button">)!
           const smallParent = el.closest('button, a');
           const target = (smallParent && smallParent.getBoundingClientRect().width <= 56 && smallParent.getBoundingClientRect().height <= 56)
             ? smallParent
@@ -540,23 +541,25 @@ enum SecureAutomationJS {
           out.push(target);
         };
 
-        // 1. Explicit plus/add icons strictly in the right half
-        for (const el of row.querySelectorAll('.fa-plus, .fa-plus-circle, .fa-circle-plus, .bi-plus, .bi-plus-circle, [title*="Add" i], [aria-label*="Add" i]')) {
+        // 1. Explicit plus/add icons anywhere in this heading's horizontal header band
+        for (const el of queryAllAcrossDocs('.fa-plus, .fa-plus-circle, .fa-circle-plus, .bi-plus, .bi-plus-circle, [title*="Add" i], [aria-label*="Add" i]')) {
           if (!isVisible(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.left >= minLeft && r.right <= rowRect.right - 10) {
+          const cy = r.top + r.height / 2;
+          if (cy >= bandTop && cy <= bandBottom && r.left >= bandMinLeft && r.right <= bandMaxRight) {
             addCand(el);
           }
         }
 
-        // 2. Geometric action-cluster scan: leftmost small icon in [55% .. right-22px] = ⊕ (before Edit pencil & Delete trash)
-        const icons = Array.from(row.querySelectorAll('button, a, svg, i, img, mat-icon, fa-icon, span, [role="button"]'))
+        // 2. Geometric action-cluster scan in the heading's horizontal header band: leftmost small icon = ⊕ (before Edit pencil & Delete trash)
+        const icons = queryAllAcrossDocs('button, a, svg, i, img, mat-icon, fa-icon, span, [role="button"]')
           .filter((el) => {
             if (!isVisible(el)) return false;
             const r = el.getBoundingClientRect();
+            const cy = r.top + r.height / 2;
+            if (cy < bandTop || cy > bandBottom) return false;
             if (r.width < 10 || r.width > 44 || r.height < 10 || r.height > 44) return false;
-            if (r.left < minLeft || r.right > maxRight) return false;
-            // NEVER pick 'See more' or '₹ 38435.87' text spans/links — the ⊕ icon has zero text (or just '+')!
+            if (r.left < bandMinLeft || r.right > bandMaxRight) return false;
             const rawTxt = (el.innerText || '').trim();
             if (rawTxt.length > 1) return false;
             const win = el.ownerDocument?.defaultView || window;
@@ -873,9 +876,16 @@ enum SecureAutomationJS {
 
         const plusCands = findAddItemCandidatesInRow(row);
         const rr = row.getBoundingClientRect();
-        for (const frac of [0.83, 0.80, 0.86, 0.76, 0.73]) {
-          const px = rr.left + rr.width * frac;
-          const py = rr.top + Math.min(rr.height * 0.5, 28);
+        const probeXs = [
+          rr.left + rr.width * 0.83,
+          rr.left + rr.width * 0.76,
+          vw * 0.34,
+          vw * 0.31,
+          vw * 0.37,
+          vw * 0.28
+        ];
+        for (const px of probeXs) {
+          const py = rr.top + Math.min(rr.height * 0.5, 26);
           try {
             const hit = (row.ownerDocument || document).elementFromPoint(px, py);
             if (hit && !plusCands.includes(hit)) {
@@ -1684,7 +1694,7 @@ enum SecureAutomationJS {
         hideCursor,
         isPortalLoading
       };
-      window.__SECURE_AI_IPAD_V28__ = true;
+      window.__SECURE_AI_IPAD_V29__ = true;
     })();
     """#
 }

@@ -349,6 +349,7 @@ final class PDFEstimateParser {
         var s = raw
             .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"Page\s+\d+\s+of\s+\d+"#, with: " ", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"^\s*(?:Sl|SI)\.?\s*No\.?\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: "×", with: "X")
             .replacingOccurrences(of: #"[^A-Za-z0-9 ]"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
