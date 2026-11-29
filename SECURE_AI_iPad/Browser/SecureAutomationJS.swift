@@ -8,7 +8,7 @@ import Foundation
 enum SecureAutomationJS {
     static let engineScript: String = #"""
     (function() {
-      if (window.__SECURE_AI_IPAD_V29__) return;
+      if (window.__SECURE_AI_IPAD_V30__) return;
 
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -472,11 +472,13 @@ enum SecureAutomationJS {
         for (const el of queryAllAcrossDocs('div, li, tr, mat-expansion-panel-header, button, a, p, span, h5, h6')) {
           if (!isVisible(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.left > vw * 0.44 || r.width < 40 || r.height > 120) continue;
+          // Strictly stay inside the LEFT heading panel (never leak into right-panel item titles like "54.5.22.7C Reinforcement...")
+          if (r.left > vw * 0.35 || r.right > vw * 0.46 || r.width < 40 || r.height > 120) continue;
           const txt = (el.innerText || '').trim().toUpperCase();
           if (!txt || txt.includes('NO APPENDIX ADDED') || txt.includes('ADD APPENDIX/DESCRIPTION') || txt.includes('VB-G RAM G TOTAL')) continue;
 
-          if (txt.includes('ANALYSIS OF RATES') || (targetText.length >= 3 && txt.includes(targetText))) {
+          // Every real SECURE v2 heading header contains "ANALYSIS OF RATES" — never match an SOR item description!
+          if (txt.includes('ANALYSIS OF RATES')) {
             // Walk up to the FULL-WIDTH heading header bar (>= 30% of viewport width) so it includes [⊕, Edit, Trash] on the right!
             let row = el;
             for (let step = 0; step < 7 && row.parentElement; step++) {
@@ -1694,7 +1696,7 @@ enum SecureAutomationJS {
         hideCursor,
         isPortalLoading
       };
-      window.__SECURE_AI_IPAD_V29__ = true;
+      window.__SECURE_AI_IPAD_V30__ = true;
     })();
     """#
 }
