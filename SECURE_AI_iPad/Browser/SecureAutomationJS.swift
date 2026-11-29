@@ -8,7 +8,7 @@ import Foundation
 enum SecureAutomationJS {
     static let engineScript: String = #"""
     (function() {
-      if (window.__SECURE_AI_IPAD_V30__) return;
+      if (window.__SECURE_AI_IPAD_V31__) return;
 
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -506,14 +506,61 @@ enum SecureAutomationJS {
 
         filtered.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 
+        const cleanRowTitle = (r) => {
+          const firstLine = ((r.innerText || '').split('\n')[0] || '');
+          return firstLine
+            .replace(/See more.*/i, '')
+            .replace(/See less.*/i, '')
+            .replace(/₹.*$/i, '')
+            .replace(/\.\.\./g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toUpperCase();
+        };
+
+        const commonPrefixLen = (a, b) => {
+          const n = Math.min(a.length, b.length);
+          let k = 0;
+          while (k < n && a[k] === b[k]) k++;
+          return k;
+        };
+
         if (targetText.length >= 3) {
-          const exact = filtered.find((r) => (r.innerText || '').toUpperCase().includes(targetText));
-          if (exact) return exact;
-          const prefix14 = targetText.slice(0, 14).trim();
-          if (prefix14.length >= 6) {
-            const prefMatch = filtered.find((r) => (r.innerText || '').toUpperCase().includes(prefix14));
-            if (prefMatch) return prefMatch;
+          // 1. Check filtered[headingIndex] FIRST! Fixes multiple headings sharing a prefix like
+          //    "CEMENT PLASTER", "CEMENT PLASTER IN CE...", and "CEMENT PLASTER WITH ..."!
+          if (headingIndex >= 0 && headingIndex < filtered.length) {
+            const idxRow = filtered[headingIndex];
+            const idxTitle = cleanRowTitle(idxRow);
+            if (idxTitle && (
+              idxTitle === targetText ||
+              targetText.startsWith(idxTitle) ||
+              idxTitle.startsWith(targetText) ||
+              commonPrefixLen(idxTitle, targetText) >= Math.min(10, targetText.length)
+            )) {
+              return idxRow;
+            }
           }
+
+          // 2. Exact title match (not substring match that confuses "CEMENT PLASTER" with "CEMENT PLASTER IN CEILING")
+          const exactTitle = filtered.find((r) => cleanRowTitle(r) === targetText);
+          if (exactTitle) return exactTitle;
+
+          // 3. Score all rows by longest common prefix length (so "CEMENT PLASTER IN CE" beats "CEMENT PLASTER"!)
+          let bestRow = null;
+          let bestScore = 0;
+          for (let i = 0; i < filtered.length; i++) {
+            const rt = cleanRowTitle(filtered[i]);
+            if (!rt) continue;
+            let sc = commonPrefixLen(rt, targetText);
+            if (targetText.startsWith(rt) && rt.length >= 8) sc += rt.length;
+            if (rt.startsWith(targetText)) sc += targetText.length;
+            if (i === headingIndex) sc += 3;
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestRow = filtered[i];
+            }
+          }
+          if (bestRow && bestScore >= 10) return bestRow;
         }
         return filtered[headingIndex] || filtered[filtered.length - 1] || null;
       }
@@ -1696,7 +1743,7 @@ enum SecureAutomationJS {
         hideCursor,
         isPortalLoading
       };
-      window.__SECURE_AI_IPAD_V30__ = true;
+      window.__SECURE_AI_IPAD_V31__ = true;
     })();
     """#
 }

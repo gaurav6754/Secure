@@ -316,6 +316,26 @@ final class PDFEstimateParser {
             descTokens.removeFirst()
         }
 
+        // Mathematical guard: if a description ends with a number (e.g. "WINDOW 2 1 0.915 1.220 1.0 1.1160"),
+        // verify whether dropping the first tailNumber makes the product match Quantity!
+        while tailNumbers.count > 3 {
+            let parsed = tailNumbers.compactMap { Double($0) }
+            guard parsed.count == tailNumbers.count, let rawQty = parsed.last else { break }
+            let targetQty = abs(rawQty)
+            guard targetQty > 0 else { break }
+            let fullProd = parsed.dropLast().reduce(1.0) { $0 * abs($1) }
+            let dropFirstProd = parsed.dropFirst().dropLast().reduce(1.0) { $0 * abs($1) }
+            let tol = max(0.02, targetQty * 0.015)
+            let fullErr = abs(fullProd - targetQty)
+            let dropErr = abs(dropFirstProd - targetQty)
+            let leadingIsLabelIndex = (tailNumbers.count >= 6 && abs(parsed[0] - 1.0) < 0.0001 && dropErr <= tol)
+            if (dropErr <= tol && dropErr < fullErr * 0.25) || leadingIsLabelIndex {
+                descTokens.append(tailNumbers.removeFirst())
+            } else {
+                break
+            }
+        }
+
         let rawCombined = (pendingDescParts + descTokens).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         let combinedDesc = cleanAndReorderSecureDesc(rawCombined)
         pendingDescParts.removeAll()

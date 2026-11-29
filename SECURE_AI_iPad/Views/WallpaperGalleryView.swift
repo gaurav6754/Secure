@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import CryptoKit
 
 enum WallpaperKind: String, Codable, CaseIterable {
     case off = "none"
@@ -64,7 +65,178 @@ final class WallpaperCatalog {
     }
 }
 
-// MARK: - 120Hz Off-Main-Thread Image Cache (Zero Scroll Hitches)
+// MARK: - Permanent Local Offline App-Data Store (Zero Internet After Download!)
+@MainActor
+final class WallpaperOfflineStore: ObservableObject {
+    static let shared = WallpaperOfflineStore()
+
+    @Published var downloadedKeys: Set<String> = []
+    @Published var isBatchDownloading: Bool = false
+    @Published var batchCompleted: Int = 0
+    @Published var batchTotal: Int = 0
+    @Published var batchStatusText: String = ""
+    @Published var totalStorageMB: Double = 0.0
+
+    private var batchTask: Task<Void, Never>? = nil
+    private var activeSingleDownloads: Set<String> = []
+
+    private let folderURL: URL = {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = appSupport.appendingPathComponent("SecureAIWallpapers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private let downloadSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }()
+
+    private init() {
+        refreshInventory()
+    }
+
+    nonisolated static func cacheKey(for urlString: String, isVideo: Bool) -> String {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "\(hex).\(isVideo ? "mp4" : "jpg")"
+    }
+
+    func localFileURL(for urlString: String, isVideo: Bool) -> URL {
+        folderURL.appendingPathComponent(Self.cacheKey(for: urlString, isVideo: isVideo))
+    }
+
+    func existingLocalFileURL(for urlString: String, isVideo: Bool) -> URL? {
+        let key = Self.cacheKey(for: urlString, isVideo: isVideo)
+        let url = folderURL.appendingPathComponent(key)
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        return nil
+    }
+
+    func isDownloaded(_ urlString: String, isVideo: Bool) -> Bool {
+        downloadedKeys.contains(Self.cacheKey(for: urlString, isVideo: isVideo))
+    }
+
+    func refreshInventory() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.fileSizeKey]) else {
+            downloadedKeys = []
+            totalStorageMB = 0
+            return
+        }
+        var keys = Set<String>()
+        var bytes: Int64 = 0
+        for f in files {
+            keys.insert(f.lastPathComponent)
+            if let sz = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                bytes += Int64(sz)
+            }
+        }
+        downloadedKeys = keys
+        totalStorageMB = Double(bytes) / (1024.0 * 1024.0)
+    }
+
+    func ensureDownloaded(urlString: String, fallbackUrlString: String = "", isVideo: Bool) async -> URL? {
+        if let existing = existingLocalFileURL(for: urlString, isVideo: isVideo) {
+            return existing
+        }
+        let key = Self.cacheKey(for: urlString, isVideo: isVideo)
+        if activeSingleDownloads.contains(key) {
+            return nil
+        }
+        activeSingleDownloads.insert(key)
+        defer { activeSingleDownloads.remove(key) }
+
+        let targetURL = localFileURL(for: urlString, isVideo: isVideo)
+        let resolvedString: String
+        if !isVideo && urlString.contains("images.pexels.com") {
+            let sep = urlString.contains("?") ? "&" : "?"
+            resolvedString = "\(urlString)\(sep)auto=compress&cs=tinysrgb&w=1080"
+        } else {
+            resolvedString = urlString
+        }
+
+        let candidates = [resolvedString, fallbackUrlString].filter { !$0.isEmpty }
+        for cand in candidates {
+            guard let remoteURL = URL(string: cand) else { continue }
+            do {
+                let (tempURL, resp) = try await downloadSession.download(from: remoteURL)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    continue
+                }
+                if FileManager.default.fileExists(atPath: targetURL.path) {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: targetURL)
+                downloadedKeys.insert(key)
+                refreshInventory()
+                return targetURL
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    func downloadBatch(_ items: [WallpaperItem], packName: String) {
+        cancelBatch()
+        let pending = items.filter { !isDownloaded($0.url, isVideo: $0.kind == .live) }
+        if pending.isEmpty {
+            batchStatusText = "All \(items.count) \(packName) already saved offline!"
+            return
+        }
+        isBatchDownloading = true
+        batchCompleted = 0
+        batchTotal = pending.count
+        batchStatusText = "Downloading \(packName) (0/\(pending.count))..."
+
+        batchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for (idx, item) in pending.enumerated() {
+                if Task.isCancelled { break }
+                _ = await self.ensureDownloaded(
+                    urlString: item.url,
+                    fallbackUrlString: item.fallbackUrl ?? "",
+                    isVideo: item.kind == .live
+                )
+                self.batchCompleted = idx + 1
+                self.batchStatusText = "Saved \(self.batchCompleted)/\(self.batchTotal) \(packName) offline..."
+            }
+            self.isBatchDownloading = false
+            self.refreshInventory()
+            if !Task.isCancelled {
+                self.batchStatusText = "Saved \(packName) offline (\(String(format: "%.1f", self.totalStorageMB)) MB total)."
+            }
+        }
+    }
+
+    func cancelBatch() {
+        batchTask?.cancel()
+        batchTask = nil
+        isBatchDownloading = false
+    }
+
+    func clearAllOfflineData() {
+        cancelBatch()
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil) {
+            for f in files {
+                try? fm.removeItem(at: f)
+            }
+        }
+        refreshInventory()
+        batchStatusText = "Cleared local wallpaper storage."
+    }
+}
+
+// MARK: - 120Hz Off-Main-Thread Image Cache (Reads Local App Data First, Zero Scroll Hitches)
 final class WallpaperImageCache {
     static let shared = WallpaperImageCache()
 
@@ -77,7 +249,7 @@ final class WallpaperImageCache {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 180 * 1024 * 1024, diskPath: "secure_ai_wallpaper_cache")
+        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 220 * 1024 * 1024, diskPath: "secure_ai_wallpaper_cache")
         cfg.requestCachePolicy = .returnCacheDataElseLoad
         cfg.timeoutIntervalForRequest = 18
         return URLSession(configuration: cfg)
@@ -87,15 +259,35 @@ final class WallpaperImageCache {
         cache.object(forKey: key as NSString)
     }
 
-    func load(url: URL) async -> UIImage? {
+    func load(url: URL, rawURLString: String, saveOffline: Bool) async -> UIImage? {
         let key = url.absoluteString
         if let hit = cache.object(forKey: key as NSString) {
             return hit
         }
+        // 1. Check permanent local Application Support file first (0ms offline load!)
+        let localURL = await MainActor.run {
+            WallpaperOfflineStore.shared.existingLocalFileURL(for: rawURLString, isVideo: false)
+        }
+        if let localURL, let data = try? Data(contentsOf: localURL), let raw = UIImage(data: data) {
+            let decoded = await Task.detached(priority: .utility) { () -> UIImage in
+                raw.preparingForDisplay() ?? raw
+            }.value
+            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+            cache.setObject(decoded, forKey: key as NSString, cost: max(cost, 1))
+            return decoded
+        }
+
+        // 2. Fetch once from network and persist to Application Support if full backdrop
         do {
             let (data, _) = try await session.data(from: url)
             guard let raw = UIImage(data: data) else { return nil }
-            // Decompress image off the main thread so 120Hz ProMotion scrolling never drops a frame
+            if saveOffline {
+                let dest = await MainActor.run {
+                    WallpaperOfflineStore.shared.localFileURL(for: rawURLString, isVideo: false)
+                }
+                try? data.write(to: dest, options: .atomic)
+                await MainActor.run { WallpaperOfflineStore.shared.refreshInventory() }
+            }
             let decoded = await Task.detached(priority: .utility) { () -> UIImage in
                 raw.preparingForDisplay() ?? raw
             }.value
@@ -144,7 +336,7 @@ struct StaticWallpaperImageView: View {
                 image = hit
                 return
             }
-            let loaded = await WallpaperImageCache.shared.load(url: url)
+            let loaded = await WallpaperImageCache.shared.load(url: url, rawURLString: urlString, saveOffline: !isThumbnail)
             if !Task.isCancelled {
                 image = loaded
             }
@@ -152,7 +344,7 @@ struct StaticWallpaperImageView: View {
     }
 }
 
-// MARK: - 120Hz Hardware VideoToolbox Live MP4 Wallpaper Player (AVPlayerLayer + AVPlayerLooper)
+// MARK: - 120Hz Hardware VideoToolbox Live MP4 Wallpaper Player (Local Offline SSD First!)
 @MainActor
 final class LoopingPlayerContainerView: UIView {
     private let playerLayer = AVPlayerLayer()
@@ -161,6 +353,7 @@ final class LoopingPlayerContainerView: UIView {
     private var currentURLString: String = ""
     private var fallbackURLString: String = ""
     private var statusObserver: NSKeyValueObservation?
+    private var downloadTask: Task<Void, Never>? = nil
     private var triedFallback: Bool = false
 
     override init(frame: CGRect) {
@@ -189,26 +382,52 @@ final class LoopingPlayerContainerView: UIView {
             currentURLString = urlString
             fallbackURLString = fallbackUrlString
             triedFallback = false
-            loadStream(urlString: urlString, isActive: isActive)
+            loadLocalOrRemote(urlString: urlString, fallbackUrlString: fallbackUrlString, isActive: isActive)
         } else {
             setPlaying(isActive)
         }
     }
 
-    private func loadStream(urlString: String, isActive: Bool) {
-        tearDown()
-        guard let url = URL(string: urlString) else { return }
+    private func loadLocalOrRemote(urlString: String, fallbackUrlString: String, isActive: Bool) {
+        downloadTask?.cancel()
+        downloadTask = nil
+
+        // 1. If already saved in Application Support/SecureAIWallpapers, play INSTANTLY from local SSD (0 internet)!
+        if let localURL = WallpaperOfflineStore.shared.existingLocalFileURL(for: urlString, isVideo: true) {
+            playAsset(url: localURL, originalURLString: urlString, isLocal: true, isActive: isActive)
+            return
+        }
+
+        // 2. Otherwise start streaming immediately AND save to local app data once in the background
+        if let remoteURL = URL(string: urlString) {
+            playAsset(url: remoteURL, originalURLString: urlString, isLocal: false, isActive: isActive)
+        }
+        downloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let savedLocal = await WallpaperOfflineStore.shared.ensureDownloaded(
+                urlString: urlString,
+                fallbackUrlString: fallbackUrlString,
+                isVideo: true
+            ), !Task.isCancelled, self.currentURLString == urlString {
+                // Seamlessly switch to local SSD file so zero network bandwidth is used going forward!
+                self.playAsset(url: savedLocal, originalURLString: urlString, isLocal: true, isActive: self.queuePlayer?.rate != 0 || isActive)
+            }
+        }
+    }
+
+    private func playAsset(url: URL, originalURLString: String, isLocal: Bool, isActive: Bool) {
+        tearDown(keepDownloadTask: true)
 
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 2.0
+        item.preferredForwardBufferDuration = isLocal ? 1.0 : 2.0
 
         let player = AVQueuePlayer()
         player.isMuted = true
         player.volume = 0
         player.allowsExternalPlayback = false
         player.preventsDisplaySleepDuringVideoPlayback = false
-        player.automaticallyWaitsToMinimizeStalling = true
+        player.automaticallyWaitsToMinimizeStalling = !isLocal
         player.actionAtItemEnd = .none
 
         let playerLooper = AVPlayerLooper(player: player, templateItem: item)
@@ -216,15 +435,17 @@ final class LoopingPlayerContainerView: UIView {
         self.looper = playerLooper
         playerLayer.player = player
 
-        // Automatic fallback to original 4K download.mp4 if /hd.mp4 is unavailable on CDN
-        statusObserver = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
-            let failed = (observed.status == .failed)
-            guard failed else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !self.triedFallback && !self.fallbackURLString.isEmpty && self.fallbackURLString != urlString {
-                    self.triedFallback = true
-                    self.loadStream(urlString: self.fallbackURLString, isActive: isActive)
+        if !isLocal {
+            statusObserver = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+                let failed = (observed.status == .failed)
+                guard failed else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if !self.triedFallback && !self.fallbackURLString.isEmpty && self.fallbackURLString != originalURLString,
+                       let fbURL = URL(string: self.fallbackURLString) {
+                        self.triedFallback = true
+                        self.playAsset(url: fbURL, originalURLString: originalURLString, isLocal: false, isActive: isActive)
+                    }
                 }
             }
         }
@@ -247,7 +468,11 @@ final class LoopingPlayerContainerView: UIView {
         }
     }
 
-    func tearDown() {
+    func tearDown(keepDownloadTask: Bool = false) {
+        if !keepDownloadTask {
+            downloadTask?.cancel()
+            downloadTask = nil
+        }
         statusObserver?.invalidate()
         statusObserver = nil
         queuePlayer?.pause()
@@ -291,6 +516,7 @@ enum WallpaperGalleryTab: String, CaseIterable, Identifiable {
 
 struct WallpaperGallerySheet: View {
     @EnvironmentObject var theme: ThemeManager
+    @ObservedObject private var offline = WallpaperOfflineStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTab: WallpaperGalleryTab = .curatedLive
@@ -327,34 +553,95 @@ struct WallpaperGallerySheet: View {
         }
     }
 
+    private var activeTabItems: [WallpaperItem] {
+        switch selectedTab {
+        case .curatedLive: return catalog.curatedLive
+        case .lively108: return catalog.lively108
+        case .staticPhotos: return catalog.staticPhotos
+        case .customURL: return []
+        }
+    }
+
+    private var activeTabPackName: String {
+        switch selectedTab {
+        case .curatedLive: return "Curated Live (21)"
+        case .lively108: return "108 Live MP4"
+        case .staticPhotos: return "HD Photos (\(catalog.staticPhotos.count))"
+        case .customURL: return "Custom"
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                // Active Wallpaper Status Bar
-                HStack(spacing: 10) {
-                    Image(systemName: theme.customWallpaperKind == .live ? "play.rectangle.fill" : (theme.customWallpaperKind == .photo ? "photo.fill" : "sparkles"))
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(pal.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(theme.customWallpaperKind == .off ? "Using Built-in \(theme.wallpaper.rawValue)" : theme.customWallpaperTitle)
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(pal.fg)
-                            .lineLimit(1)
-                        Text("120Hz Hardware Compositing • Auto-pauses when sidebar hides")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(pal.muted)
-                    }
-                    Spacer()
-                    if theme.customWallpaperKind != .off {
-                        Button("Reset") {
-                            theme.clearCustomWallpaper()
+            VStack(spacing: 10) {
+                // Active Wallpaper & Permanent Offline Storage Bar
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: theme.customWallpaperKind == .live ? "play.rectangle.fill" : (theme.customWallpaperKind == .photo ? "photo.fill" : "sparkles"))
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(pal.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(theme.customWallpaperKind == .off ? "Using Built-in \(theme.wallpaper.rawValue)" : theme.customWallpaperTitle)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(pal.fg)
+                                .lineLimit(1)
+                            Text("Saved Offline: \(offline.downloadedKeys.count) files (\(String(format: "%.1f", offline.totalStorageMB)) MB) • Instant 120Hz Playback")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(pal.muted)
                         }
-                        .font(.system(size: 11.5, weight: .bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(SecureTheme.red.opacity(0.18))
-                        .foregroundColor(SecureTheme.red)
-                        .cornerRadius(8)
+                        Spacer()
+                        if theme.customWallpaperKind != .off {
+                            Button("Reset") {
+                                theme.clearCustomWallpaper()
+                            }
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(SecureTheme.red.opacity(0.18))
+                            .foregroundColor(SecureTheme.red)
+                            .cornerRadius(7)
+                        }
+                    }
+
+                    // 1-Tap Offline Pack Download Controls
+                    if selectedTab != .customURL {
+                        HStack(spacing: 8) {
+                            if offline.isBatchDownloading {
+                                ProgressView(value: Double(offline.batchCompleted), total: max(1, Double(offline.batchTotal)))
+                                    .tint(pal.accent)
+                                Button("Stop") {
+                                    offline.cancelBatch()
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(SecureTheme.red)
+                            } else {
+                                Button {
+                                    offline.downloadBatch(activeTabItems, packName: activeTabPackName)
+                                } label: {
+                                    Label("Download \(activeTabPackName) Offline", systemImage: "arrow.down.circle.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(SecureTheme.green.opacity(0.20))
+                                        .foregroundColor(SecureTheme.green)
+                                        .cornerRadius(8)
+                                }
+                                Spacer()
+                                if offline.downloadedKeys.count > 0 {
+                                    Button("Clear Cache") {
+                                        offline.clearAllOfflineData()
+                                    }
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(pal.muted)
+                                }
+                            }
+                        }
+                    }
+
+                    if !offline.batchStatusText.isEmpty {
+                        Text(offline.batchStatusText)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(pal.accent)
                     }
                 }
                 .padding(11)
@@ -442,6 +729,7 @@ struct WallpaperGallerySheet: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
                     ForEach(filteredLiveItems) { item in
                         let isSelected = (theme.customWallpaperURL == item.url && theme.customWallpaperKind == .live)
+                        let isLocal = offline.isDownloaded(item.url, isVideo: true)
                         Button {
                             theme.applyCustomWallpaper(item)
                         } label: {
@@ -467,6 +755,15 @@ struct WallpaperGallerySheet: View {
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
                                     HStack(spacing: 5) {
+                                        if isLocal {
+                                            Text("OFFLINE")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(SecureTheme.green.opacity(0.22))
+                                                .foregroundColor(SecureTheme.green)
+                                                .cornerRadius(4)
+                                        }
                                         Text(item.category)
                                             .font(.system(size: 10, weight: .semibold))
                                             .foregroundColor(pal.accent)
@@ -502,6 +799,7 @@ struct WallpaperGallerySheet: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
                 ForEach(catalog.staticPhotos) { item in
                     let isSelected = (theme.customWallpaperURL == item.url && theme.customWallpaperKind == .photo)
+                    let isLocal = offline.isDownloaded(item.url, isVideo: false)
                     Button {
                         theme.applyCustomWallpaper(item)
                     } label: {
@@ -527,6 +825,10 @@ struct WallpaperGallerySheet: View {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 14))
                                         .foregroundColor(SecureTheme.green)
+                                } else if isLocal {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(SecureTheme.green.opacity(0.9))
                                 }
                             }
                             .padding(7)
@@ -551,7 +853,7 @@ struct WallpaperGallerySheet: View {
                 Text("Apply Any Direct Wallpaper Link")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(pal.fg)
-                Text("Paste any direct .mp4 live wallpaper link or .jpg / .png / .webp static wallpaper link.")
+                Text("Paste any direct .mp4 live wallpaper link or .jpg / .png / .webp static wallpaper link. It will automatically save offline in app data.")
                     .font(.system(size: 12))
                     .foregroundColor(pal.muted)
 
@@ -584,7 +886,7 @@ struct WallpaperGallerySheet: View {
                     theme.applyCustomWallpaper(item)
                     dismiss()
                 } label: {
-                    Label("Apply Custom Wallpaper", systemImage: "checkmark.circle.fill")
+                    Label("Apply & Save Offline", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 13, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
