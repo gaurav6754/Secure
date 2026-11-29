@@ -146,12 +146,36 @@ final class GeminiAIService {
     private func postAnthropic(apiKey: String, system: String, prompt: String, attachments: [AIAttachment]) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let isFableAI = trimmedKey.lowercased().hasPrefix("sk-ant-fai-")
-        let endpointString = isFableAI
-            ? "https://api.fableaiapi.com/v1/messages"
-            : "https://api.anthropic.com/v1/messages"
-        guard let url = URL(string: endpointString) else {
+        let baseURLString = isFableAI
+            ? "https://api.fableaiapi.com"
+            : "https://api.anthropic.com"
+        guard let url = URL(string: "\(baseURLString)/v1/messages") else {
             throw NSError(domain: "GeminiAIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Claude endpoint URL."])
         }
+
+        // Auto-discover the exact models allowed for this key via GET /v1/models (essential for restricted FableAI keys like "Fable 5.2"!)
+        var discoveredModels: [String] = []
+        if let modelsURL = URL(string: "\(baseURLString)/v1/models") {
+            var mReq = URLRequest(url: modelsURL)
+            mReq.httpMethod = "GET"
+            mReq.timeoutInterval = 8
+            mReq.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
+            if isFableAI {
+                mReq.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            }
+            mReq.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if let (mData, mResp) = try? await URLSession.shared.data(for: mReq),
+               let mHttp = mResp as? HTTPURLResponse,
+               (200..<300).contains(mHttp.statusCode),
+               let mJson = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+               let list = mJson["data"] as? [[String: Any]] {
+                let ids = list.compactMap { ($0["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let preferred = ids.filter { $0.lowercased().contains("sonnet") || $0.lowercased().contains("fable") }
+                let rest = ids.filter { !preferred.contains($0) }
+                discoveredModels = preferred + rest
+            }
+        }
+
         var contentBlocks: [[String: Any]] = []
         for att in attachments {
             if att.mimeType == "application/pdf" {
@@ -168,12 +192,23 @@ final class GeminiAIService {
         }
         contentBlocks.append(["type": "text", "text": "User Civil Engineering Request:\n\(prompt)\n\nReturn ONLY raw JSON strictly in English."])
 
-        let candidateModels = [
+        let fallbackModels = [
+            "fable-5-2",
+            "fable-5.2",
+            "claude-fable-5-2",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
             "claude-sonnet-4-5",
             "claude-sonnet-4-5-20250929",
             "claude-sonnet-4-20250514",
             "claude-3-7-sonnet-20250219"
         ]
+        var candidateModels: [String] = []
+        for m in (discoveredModels + fallbackModels) {
+            if !candidateModels.contains(m) {
+                candidateModels.append(m)
+            }
+        }
         var lastError = "Claude API request failed."
 
         for model in candidateModels {
@@ -210,8 +245,9 @@ final class GeminiAIService {
             }
             let bodyText = String(data: data, encoding: .utf8) ?? "Anthropic error"
             lastError = "Claude API error (\(http.statusCode)): \(bodyText.prefix(240))"
-            // Retry next model name only on model-not-found / 404 errors
-            if http.statusCode == 404 || bodyText.lowercased().contains("model") {
+            let low = bodyText.lowercased()
+            // Retry next model on 403 model-permission restriction, 404, or model-not-found errors
+            if http.statusCode == 403 || http.statusCode == 404 || low.contains("model") || low.contains("not allowed") {
                 continue
             }
             break
