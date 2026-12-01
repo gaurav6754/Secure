@@ -328,7 +328,7 @@ final class PDFEstimateParser {
             let tol = max(0.02, targetQty * 0.015)
             let fullErr = abs(fullProd - targetQty)
             let dropErr = abs(dropFirstProd - targetQty)
-            let leadingIsLabelIndex = (tailNumbers.count >= 6 && abs(parsed[0] - 1.0) < 0.0001 && dropErr <= tol)
+            let leadingIsLabelIndex = (tailNumbers.count >= 7 && dropErr <= tol)
             if (dropErr <= tol && dropErr < fullErr * 0.25) || leadingIsLabelIndex {
                 descTokens.append(tailNumbers.removeFirst())
             } else {
