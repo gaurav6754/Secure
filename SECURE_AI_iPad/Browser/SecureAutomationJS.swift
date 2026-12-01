@@ -8,7 +8,7 @@ import Foundation
 enum SecureAutomationJS {
     static let engineScript: String = #"""
     (function() {
-      if (window.__SECURE_AI_IPAD_V31__) return;
+      if (window.__SECURE_AI_IPAD_V34__) return;
 
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1294,9 +1294,32 @@ enum SecureAutomationJS {
           if (!saveBtn) {
             return { ok: false, message: `Save Measurements button not found for ${code}.` };
           }
-          await clickEl(saveBtn);
-          await waitForPortalIdle(1000, 20000);
-          await dismissSwalIfAny();
+          const checkSwalErrorText = () => {
+            for (const pop of queryAllAcrossDocs('.swal2-popup, .swal2-html-container, .swal2-title')) {
+              if (!isVisible(pop)) continue;
+              const t = (pop.innerText || '').trim();
+              if (/failed|error|invalid|unable|required/i.test(t)) return t;
+            }
+            return '';
+          };
+
+          for (let saveAttempt = 0; saveAttempt < 3; saveAttempt++) {
+            const curSaveBtn = saveAttempt === 0 ? saveBtn : await waitForRightBtn([/save\s*measurement/i, /^save$/i, /update/i], 6);
+            if (!curSaveBtn) break;
+            await clickEl(curSaveBtn);
+            await waitForPortalIdle(1000, 20000);
+            const errTxt = checkSwalErrorText();
+            if (errTxt) {
+              await dismissSwalIfAny();
+              await sleep(650);
+              if (saveAttempt === 2) {
+                return { ok: false, message: `SECURE portal rejected measurement for ${code}: ${errTxt.slice(0, 80)}` };
+              }
+              continue;
+            }
+            await dismissSwalIfAny();
+            break;
+          }
           blurKeyboard();
           return { ok: true };
         };
@@ -1413,9 +1436,25 @@ enum SecureAutomationJS {
           const txt = (el.innerText || '').trim();
           if (!txt || txt.length > 220) continue;
           if (!txt.includes('₹')) continue;
+          if (txt.includes('@') || /read\s*more|\/(?:cum|sqm|kg|no|nos|metre|meter|rmt|day|mt|qtl)\b/i.test(txt)) continue;
           if (/analysis\s+of\s+rates/i.test(txt)) continue;
           if (/vb-g\s*ram\s*g\s*total|overall\s*total|grand\s*total|no\s+appendix\s+added|add\s+appendix/i.test(txt)) continue;
           if (sorCodeRe.test(txt)) continue;
+          // Never match an SOR item sub-div nested inside an expanded Analysis of Rates heading card!
+          let insideHeadingCard = false;
+          let anc = el.parentElement;
+          for (let step = 0; step < 6 && anc; step++) {
+            const ar = anc.getBoundingClientRect();
+            if (ar.width > vw * 0.50) break;
+            if (/analysis\s+of\s+rates/i.test(anc.innerText || '')) {
+              insideHeadingCard = true;
+              break;
+            }
+            anc = anc.parentElement;
+          }
+          if (insideHeadingCard) continue;
+          // Must look like an actual Lump Sum card (known lump sum category or (M)/(A) tag)
+          if (!/(display|cib|conveyance|gst|miscellaneous|conting|worksite|creche|drinking|first\s*aid|quality|survey|labour|welfare|cess|electrification|bft|\(m\)|\(a\)|-\s*[ma]\b)/i.test(txt)) continue;
           // Must have a small action icon (edit/trash) on the right side of the card
           const hasActionIcon = Array.from(el.querySelectorAll('button, a, svg, i, mat-icon, fa-icon, span')).some((ic) => {
             if (!isVisible(ic)) return false;
@@ -1451,10 +1490,10 @@ enum SecureAutomationJS {
         const allRows = [];
         const seenRows = new Set();
 
-        for (const el of queryAllAcrossDocs('div, li, tr, mat-expansion-panel-header')) {
+        for (const el of queryAllAcrossDocs('div, li, tr, mat-expansion-panel-header, p, span, a')) {
           if (!isVisible(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.left > vw * 0.46 || r.width < 120 || r.height > 125) continue;
+          if (r.left > vw * 0.40 || r.right > vw * 0.49 || r.width < 45 || r.height > 125) continue;
           const txt = (el.innerText || '').trim();
           if (!txt.includes('Analysis of Rates')) continue;
           if (txt.includes('Add Appendix/Description') || txt.includes('No Appendix Added')) continue;
@@ -1743,7 +1782,7 @@ enum SecureAutomationJS {
         hideCursor,
         isPortalLoading
       };
-      window.__SECURE_AI_IPAD_V31__ = true;
+      window.__SECURE_AI_IPAD_V34__ = true;
     })();
     """#
 }
