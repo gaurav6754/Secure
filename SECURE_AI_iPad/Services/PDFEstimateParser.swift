@@ -158,8 +158,13 @@ final class PDFEstimateParser {
                 continue
             }
 
-            // 2. Multi-line Lump Sum start: "Lump sum Type :"
-            if compact.range(of: #"^(?:\d{1,3}\s+)?Lump\s*sum\s*Type\s*:"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            // 2. Multi-line Lump Sum start: handles BOTH "Lump sum Type :" on 1 line AND wrapped "Lump sum" / "Type :" across lines!
+            let isSummaryLumpLine = compact.range(of: #"^Lump\s*sum\s+(?:Admin|Material)\s+[\d.,]+"#, options: [.regularExpression, .caseInsensitive]) != nil
+            let isLumpStart = !isSummaryLumpLine && (
+                compact.range(of: #"^(?:\d{1,3}\s+)?Lump\s*sum\s*Type\s*:"#, options: [.regularExpression, .caseInsensitive]) != nil ||
+                compact.range(of: #"^(?:\d{1,3}\s+)?Lump\s*sum$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            )
+            if isLumpStart {
                 flushPendingLump()
                 inMeasurementBlock = false
                 pendingDescParts.removeAll()
@@ -180,11 +185,13 @@ final class PDFEstimateParser {
 
             // Continue collecting multi-line Lump Sum fields until amount arrives
             if var ls = pendingLump {
-                // Skip standalone serial number line (e.g. "5")
-                if compact.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil {
+                // Skip standalone serial number line (e.g. "5") or wrapped "Type :" label
+                if compact.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil ||
+                   compact.range(of: #"^Type\s*:?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
                     continue
                 }
-                parseLumpSumTokens(compact, into: &ls)
+                let cleanedLine = compact.replacingOccurrences(of: #"^Type\s*:\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+                parseLumpSumTokens(cleanedLine, into: &ls)
                 pendingLump = ls
                 if ls.numericAmount > 0 {
                     flushPendingLump()

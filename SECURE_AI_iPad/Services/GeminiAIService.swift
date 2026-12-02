@@ -19,7 +19,8 @@ final class GeminiAIService {
         attachments: [AIAttachment],
         geminiApiKey: String,
         anthropicApiKey: String = "",
-        preferredProvider: String = "gemini"
+        preferredProvider: String = "gemini",
+        existingEstimate: EstimateDocument? = nil
     ) async throws -> EstimateDocument {
         let cleanGemini = geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanClaude = anthropicApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,7 +30,26 @@ final class GeminiAIService {
             throw NSError(domain: "GeminiAIService", code: 401, userInfo: [NSLocalizedDescriptionKey: "No Gemini or Claude API key found. Activate your Cloud License to auto-sync keys from your PC License Manager, or paste a key in Settings."])
         }
 
-        let catalogSummary = buildRelevantCatalogContext(for: prompt)
+        let combinedSearchText = prompt + " " + (existingEstimate?.headings.map { $0.text }.joined(separator: " ") ?? "")
+        let catalogSummary = buildRelevantCatalogContext(for: combinedSearchText)
+
+        var effectivePrompt = prompt
+        if let existing = existingEstimate {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            let existingJSON = (try? encoder.encode(existing)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            effectivePrompt = """
+            MODIFY THE FOLLOWING EXISTING BIHAR SECURE ESTIMATE ACCORDING TO THE USER'S NEW INSTRUCTION.
+            Keep all existing headings, SOR item codes, and measurement rows that the user did NOT ask to remove or change, and apply their requested edits/additions/scaling cleanly.
+
+            CURRENT ESTIMATE JSON:
+            \(existingJSON)
+
+            USER MODIFICATION REQUEST:
+            \(prompt)
+            """
+        }
+
         let systemInstruction = """
         You are SECURE AI, a senior Bihar Gram Panchayat / MGNREGA Civil Engineering Estimation Engine.
         CRITICAL RULES:
@@ -48,32 +68,36 @@ final class GeminiAIService {
                   "unit": "cum",
                   "rate": 194.4,
                   "measurements": [
-                    { "desc": "Short measurement label", "no": "1", "l": "100", "b": "3.0", "d": "0.15", "cf": "", "qty": "", "isDeduction": false }
+                    { "desc": "DRAIN EXCAVATION REACH ONE", "no": "1", "l": "30.480", "b": "0.965", "d": "0.914", "cf": "1.0", "qty": "", "isDeduction": false }
                   ]
                 }
               ]
             }
           ],
-          "lumpSums": [
-            { "type": "Material", "description": "Display Board / CIB", "amount": "5000" }
-          ]
+          "lumpSums": []
         }
-        3. Use ONLY real Bihar SECURE SOR item codes from the catalog provided below (or exact codes from an attached sample estimate PDF).
-        4. If an attached sample PDF is provided with a requested new length (e.g., 400 ft -> 500 ft), preserve all headings, SOR codes, and cross-section dimensions (B, D) while scaling lengths proportionally.
-        5. Keep every measurement dimension numeric (no units inside l/b/d/no fields). Use isDeduction=true for deductions.
-        6. Include realistic Bihar MGNREGA Lump Sum items where appropriate (Conveyance, GST, Display Board / CIB, Labour Welfare fund/Cess, Miscellaneous).
+        3. Use ONLY real Bihar SECURE Chapter 54 SOR item codes from the catalog provided below (or exact codes from an attached sample PDF / existing estimate).
+        4. Make every new estimate LONG, RICH, DETAILED, and TECHNICALLY COMPLETE like a real Bihar MGNREGA sanction-ready Detailed Estimate:
+           - Organize into 8 to 14 logical construction-sequence headings (e.g., SITE CLEARANCE, EARTHWORK EXCAVATION, DRESSING AND COMPACTION, LOCAL SAND FILLING, BRICK FLAT SOLING, PLAIN CEMENT CONCRETE BASE, BRICK WORK OR RCC WALLS, RCC COVER SLAB, CENTERING AND SHUTTERING, TMT STEEL REINFORCEMENT, CEMENT PLASTER WITH PUNNING, EARTH BACKFILLING, WORKSITE FACILITIES).
+           - Include every legitimate preparatory, structural, shuttering, reinforcement, finishing, curing, backfilling, and worksite facility item (such as 54.1.13 Drinking Water and 54.1.14A MGNREGA Mate) appropriate for the requested structure.
+           - Convert all feet/inch inputs accurately into meters (1 ft = 0.3048 m, 1 inch = 0.0254 m) to 3 decimal places, and break long structures into realistic reaches/components (e.g. REACH ONE, REACH TWO, LEFT WALL, RIGHT WALL, BASE SLAB, COVER SLAB) with exact geometric dimensions.
+           - Keep all measurement descriptions strictly alphanumeric + spaces only (NO hyphens, NO colons, NO leading digits — always start with a letter so SECURE v2 accepts them without validation popups).
+        5. Keep every measurement dimension numeric (no units inside l/b/d/no/cf fields; set cf to "1.0"). Use isDeduction=true for deductions.
+        6. IMPORTANT: Always set "lumpSums": [] (empty array) for 100% AI estimates — Lump Sums are handled separately by the engineer on SECURE.
 
-        BIHAR MGNREGA SOR CATALOG EXCERPT:
+        BIHAR MGNREGA CHAPTER 54 SOR CATALOG:
         \(catalogSummary)
         """
 
         if useClaude {
-            let raw = try await postAnthropic(apiKey: cleanClaude, system: systemInstruction, prompt: prompt, attachments: attachments)
-            return try decodeEstimateJSON(raw, sourceName: "100% AI (Claude)")
+            let raw = try await postAnthropic(apiKey: cleanClaude, system: systemInstruction, prompt: effectivePrompt, attachments: attachments)
+            var est = try decodeEstimateJSON(raw, sourceName: existingEstimate != nil ? "100% AI Modified (Claude)" : "100% AI (Claude)")
+            est.lumpSums = []
+            return est
         }
 
         var parts: [[String: Any]] = [
-            ["text": "User Civil Engineering Request:\n\(prompt)\n\nGenerate the complete SECURE estimate JSON strictly in English."]
+            ["text": "User Civil Engineering Request:\n\(effectivePrompt)\n\nGenerate the complete, detailed SECURE estimate JSON strictly in English."]
         ]
         for att in attachments {
             parts.append([
@@ -88,7 +112,8 @@ final class GeminiAIService {
             "system_instruction": ["parts": [["text": systemInstruction]]],
             "contents": [["role": "user", "parts": parts]],
             "generationConfig": [
-                "temperature": 0.2,
+                "temperature": 0.25,
+                "maxOutputTokens": 16384,
                 "responseMimeType": "application/json"
             ]
         ]
@@ -99,7 +124,9 @@ final class GeminiAIService {
         for model in models {
             do {
                 let rawJSON = try await postGemini(model: model, apiKey: cleanGemini, payload: payload)
-                return try decodeEstimateJSON(rawJSON, sourceName: "100% AI (\(model))")
+                var est = try decodeEstimateJSON(rawJSON, sourceName: existingEstimate != nil ? "100% AI Modified (\(model))" : "100% AI (\(model))")
+                est.lumpSums = []
+                return est
             } catch {
                 lastError = error
             }
@@ -107,8 +134,10 @@ final class GeminiAIService {
 
         // Automatic fallback to synced Claude key if Gemini fails
         if !cleanClaude.isEmpty {
-            let raw = try await postAnthropic(apiKey: cleanClaude, system: systemInstruction, prompt: prompt, attachments: attachments)
-            return try decodeEstimateJSON(raw, sourceName: "100% AI (Claude Fallback)")
+            let raw = try await postAnthropic(apiKey: cleanClaude, system: systemInstruction, prompt: effectivePrompt, attachments: attachments)
+            var est = try decodeEstimateJSON(raw, sourceName: existingEstimate != nil ? "100% AI Modified (Claude)" : "100% AI (Claude Fallback)")
+            est.lumpSums = []
+            return est
         }
         throw lastError
     }
@@ -214,7 +243,7 @@ final class GeminiAIService {
         for model in candidateModels {
             let body: [String: Any] = [
                 "model": model,
-                "max_tokens": 8192,
+                "max_tokens": 16384,
                 "system": system,
                 "messages": [["role": "user", "content": contentBlocks]]
             ]
@@ -302,15 +331,23 @@ final class GeminiAIService {
         guard !all.isEmpty else { return "(Catalog not bundled)" }
         let words = Set(prompt.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 3 })
 
+        let coreCodes: Set<String> = [
+            "54.2.32", "54.TM.2.42.A", "54.TM.2.43C", "54.2.8.1", "54.1.1A", "54.23.7",
+            "54.2.28", "54.2.26", "54.11.72A", "54.11.72", "54.11.73", "54.16.7.1",
+            "54.4.1.3", "54.4.3.1", "54.6.1.12A", "54.6.3A", "54.6.18.4A", "54.6.19A",
+            "54.5.1.3", "54.5.2.3", "54.5.3", "54.5.9.1", "54.5.9.2", "54.5.9.4", "54.5.9.6",
+            "54.5.22.7A", "54.5.22.7B", "54.5.22.7C", "54.5.22.7", "54.13.11.4", "54.13.17.2",
+            "54.1.13", "54.1.14A"
+        ]
         let scored = all.map { item -> (SORCatalogItem, Int) in
             let hay = "\(item.code) \(item.description) \(item.section)".lowercased()
-            var score = 0
+            var score = coreCodes.contains(item.code.uppercased()) ? 5 : 0
             for w in words where hay.contains(w) { score += 2 }
             if item.code.hasPrefix("54.") { score += 1 }
             return (item, score)
         }
         .sorted { $0.1 > $1.1 }
-        .prefix(75)
+        .prefix(140)
 
         return scored.map { item, _ in
             "\(item.code) | \(item.unit) | ₹\(item.rate) | \(item.description.prefix(120))"
